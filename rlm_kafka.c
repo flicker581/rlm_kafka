@@ -50,6 +50,7 @@ kafka {
           stop = "..."
 	        interim-update = "..."
        }
+       raw_message = Dualstack-Message
     }
 }
  */
@@ -70,6 +71,7 @@ static const CONF_PARSER acct_config[] = {
   { "reference", FR_CONF_OFFSET(PW_TYPE_STRING | PW_TYPE_XLAT, rlm_kafka_t, accounting.reference), NULL },
   { "key", FR_CONF_OFFSET(PW_TYPE_STRING | PW_TYPE_XLAT, rlm_kafka_t, accounting.key), NULL},
   { "messages", FR_CONF_POINTER(PW_TYPE_SUBSECTION, NULL), (void const*) messages_config },
+  { "raw_message", FR_CONF_OFFSET(PW_TYPE_STRING | PW_TYPE_ATTRIBUTE, rlm_kafka_t, accounting.raw_message), NULL},
 
   CONF_PARSER_TERMINATOR
 };
@@ -110,6 +112,7 @@ static int mod_instantiate(CONF_SECTION *conf, void *instance)
   CONF_SECTION *cs = cf_section_sub_find(conf, "accounting");
   CONF_SECTION *gc = cf_section_sub_find(conf, "global-config");
   CONF_SECTION *tc = cf_section_sub_find(conf, "topic-config");
+  DICT_ATTR const *da;
 
   const char **arr;
   size_t cnt;
@@ -180,48 +183,43 @@ static int mod_instantiate(CONF_SECTION *conf, void *instance)
 
   MDEBUG3("Creating instance for topic: %s", inst->topic);
   inst->rkt = rd_kafka_topic_new(inst->rk, inst->topic, inst->tconf);
+
+  da = dict_attrbyname(inst->accounting.raw_message);
+  rad_assert(da != NULL);
+  inst->accounting.msg_attr = da;
   
   return RLM_MODULE_OK;
 }
 
 #ifdef WITH_ACCOUNTING
 
+#define ASSIGN(_x,_y) memcpy(&_x, &_y, sizeof(_x))
+
 /*
  *	Write accounting information to Kafka
  */
-static rlm_rcode_t CC_HINT(nonnull) mod_accounting(UNUSED void *instance, UNUSED REQUEST *request)
+static rlm_rcode_t CC_HINT(nonnull) mod_accounting(UNUSED void *instance, REQUEST *request)
 {
   rlm_kafka_t *inst = instance;
   rd_kafka_resp_err_t err;
-  char *key = NULL;
+  //char *key = NULL;
+  VALUE_PAIR *msg_vp;
   char *message = NULL;
-  char *ref = NULL;
+  size_t msg_size;
+  //char *ref = NULL;
 
-  if (radius_axlat(&ref, request, inst->accounting.reference, NULL, NULL) < 0) return RLM_MODULE_NOOP;
-
-  if (radius_axlat(&key, request, inst->accounting.key, NULL, NULL) < 0) {
-    talloc_free(ref);
-    return RLM_MODULE_NOOP;
+  msg_vp = fr_pair_find_by_da(request->packet->vps, inst->accounting.msg_attr, TAG_ANY);
+  if (!msg_vp) {
+      return RLM_MODULE_NOOP;
   }
-  RDEBUG3("message key=%s\n", key);
 
-  CONF_PAIR *cp = cf_pair_find(inst->accounting.messages, ref);
-  const char *schema = cf_pair_value(cp);
+  ASSIGN(message,msg_vp->vp_strvalue);
+  msg_size = msg_vp->vp_length;
 
-  if (radius_axlat(&message, request, schema, NULL, NULL) < 0) {
-    talloc_free(ref);
-    talloc_free(key);
-    return RLM_MODULE_NOOP;
-  }
-  
-  size_t len = strlen(message);
-  size_t key_len = strlen(key);
-  
   err = rd_kafka_producev(inst->rk,
           RD_KAFKA_V_RKT(inst->rkt),
           RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
-          RD_KAFKA_V_KEY(key, key_len),
-          RD_KAFKA_V_VALUE(message, len),
+          RD_KAFKA_V_VALUE(message, msg_size),
           RD_KAFKA_V_OPAQUE(NULL),
           RD_KAFKA_V_END);
   if (err) {

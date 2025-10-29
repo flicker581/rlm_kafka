@@ -3,6 +3,8 @@ typedef struct rlm_kafka_acct_section {
 
   char const *reference;
   char const *key;
+  char const *raw_message;
+  DICT_ATTR const *msg_attr;
 } rlm_kafka_acct_section_t;
 
 /*
