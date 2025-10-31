@@ -91,7 +91,7 @@ static const CONF_PARSER module_config[] = {
   CONF_PARSER_TERMINATOR
 };
 
-static int stats_cb (rd_kafka_t *rk, char *json, size_t json_len,
+static int stats_cb (UNUSED rd_kafka_t *rk, char *json, UNUSED size_t json_len,
 		     void *opaque) {
   DEBUG3("stats callback");
   rlm_kafka_t *inst = opaque;
@@ -194,47 +194,65 @@ static rlm_rcode_t CC_HINT(nonnull) mod_accounting(UNUSED void *instance, UNUSED
   rlm_kafka_t *inst = instance;
   rd_kafka_resp_err_t err;
   char *key = NULL;
+  size_t key_len;
   char *message = NULL;
+  size_t message_len;
   char *ref = NULL;
+  VALUE_PAIR *vp;
+  rlm_rcode_t rcode = RLM_MODULE_OK;
 
-  if (radius_axlat(&ref, request, inst->accounting.reference, NULL, NULL) < 0) return RLM_MODULE_NOOP;
+  if (radius_axlat(&ref, request, inst->accounting.reference, NULL, NULL) < 0) return RLM_MODULE_FAIL;
 
   if (radius_axlat(&key, request, inst->accounting.key, NULL, NULL) < 0) {
-    talloc_free(ref);
-    return RLM_MODULE_NOOP;
+    key = NULL;
+    key_len = 0;
+    RDEBUG("no message key");
+  } else {
+    key_len = strlen(key);
+    RDEBUG3("message key=%s\n", key);
   }
-  RDEBUG3("message key=%s\n", key);
 
   CONF_PAIR *cp = cf_pair_find(inst->accounting.messages, ref);
-  const char *schema = cf_pair_value(cp);
-
-  if (radius_axlat(&message, request, schema, NULL, NULL) < 0) {
-    talloc_free(ref);
-    talloc_free(key);
+  if (!cp) {
+    RDEBUG("no message found by reference");
     return RLM_MODULE_NOOP;
   }
-  
-  size_t len = strlen(message);
-  size_t key_len = strlen(key);
-  
+  const char *schema = cf_pair_value(cp);
+  if (*schema == '&') {
+    // attribute referenced can hold binary value
+    if (radius_get_vp(&vp, request, schema) < 0) {
+      REDEBUG("unable to get message from attribute");
+      return RLM_MODULE_FAIL;
+    }
+    if ((vp->da->type != PW_TYPE_OCTETS) && (vp->da->type != PW_TYPE_STRING)) {
+      REDEBUG("message attribute should be 'string' or 'octets'");
+      return RLM_MODULE_FAIL;
+    }
+    message = vp->data.ptr;
+    message_len = vp->vp_length;
+  } else {
+    if (radius_axlat(&message, request, schema, NULL, NULL) < 0) return RLM_MODULE_NOOP;
+    message_len = strlen(message);
+  }
+
   err = rd_kafka_producev(inst->rk,
           RD_KAFKA_V_RKT(inst->rkt),
           RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
           RD_KAFKA_V_KEY(key, key_len),
-          RD_KAFKA_V_VALUE(message, len),
+          RD_KAFKA_V_VALUE(message, message_len),
           RD_KAFKA_V_OPAQUE(NULL),
           RD_KAFKA_V_END);
   if (err) {
-    RDEBUG3("Failed to produce to topic: %s: %s\n",
+    REDEBUG3("Failed to produce to topic: %s: %s\n",
             inst->topic, rd_kafka_err2str(err));
+    rcode = RLM_MODULE_FAIL;
   }
-
 
   /* non-blocking */
   RDEBUG3("Polling kafka");
   rd_kafka_poll(inst->rk, 0);
 
-  return RLM_MODULE_OK;
+  return rcode;
 }
 #endif
 
